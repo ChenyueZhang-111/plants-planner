@@ -1,0 +1,23 @@
+name: Daily Reminder
+on:
+  schedule:
+    - cron: '0 0 * * *'   # 每天 UTC 0点（北京时间早上8点）
+  workflow_dispatch:      # 允许你手动点击测试
+
+jobs:
+  send-reminders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+      - run: pip install psycopg2-binary
+      - name: Run reminder script
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+        run: python reminder.py
