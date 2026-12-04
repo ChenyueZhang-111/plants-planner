@@ -6,6 +6,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import pandas as pd
 import io
+import re
 
 # 从云端 secrets 读取数据库连接
 DB_URL = st.secrets["DATABASE_URL"]
@@ -26,7 +27,7 @@ MORANDI_COLORS = [
     "#E0E5E9", "#D2D8D8", "#B5C4C8", "#D8CFC4", "#E5DFDA",
     "#D2C9C4", "#C4C9C8", "#D8C9CC", "#E5D5C4", "#C8D2C4"
 ]
-LOCATIONS = ["228生长架", "230生长架", "230气候箱", "组培间", "温室"]
+LOCATIONS = ["228生长架", "230生长架", "230气候箱", "组培间", "未指定"]
 
 def get_conn():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
@@ -34,12 +35,13 @@ def get_conn():
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
-    # 建个人植物一览表 (包含平板萌发字段)
+    # 建个人植物一览表
     cur.execute("""
         CREATE TABLE IF NOT EXISTS plant_records (
             id SERIAL PRIMARY KEY,
             user_id INTEGER REFERENCES users(id),
             genotype TEXT NOT NULL,
+            seed_id TEXT,
             planting_date DATE NOT NULL,
             pot_count INTEGER NOT NULL,
             germination_days INTEGER NOT NULL DEFAULT 2,
@@ -53,8 +55,9 @@ def init_db():
     try:
         cur.execute("ALTER TABLE plant_records ADD COLUMN is_plate_grown BOOLEAN DEFAULT FALSE;")
         cur.execute("ALTER TABLE plant_records ADD COLUMN plate_germination_date DATE;")
+        cur.execute("ALTER TABLE plant_records ADD COLUMN seed_id TEXT;")
     except:
-        pass # 已经存在则跳过
+        pass 
     conn.commit()
     conn.close()
 
@@ -237,20 +240,20 @@ def get_plant_records(user_id):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
-        SELECT id, genotype, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date
+        SELECT id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date
         FROM plant_records WHERE user_id = %s ORDER BY planting_date DESC
     """, (user_id,))
     rows = cur.fetchall()
     conn.close()
     return rows
 
-def add_plant_record(user_id, genotype, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date):
+def add_plant_record(user_id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO plant_records (user_id, genotype, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-    """, (user_id, genotype, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date))
+        INSERT INTO plant_records (user_id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+    """, (user_id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date))
     conn.commit()
     conn.close()
 
@@ -269,6 +272,10 @@ def import_plant_records(user_id, df):
         try:
             genotype = str(row.get('基因型', row.get('Genotype', '未知'))).strip()
             if not genotype or genotype == 'nan': continue
+            
+            # 获取种子编号
+            seed_id = str(row.get('From package', row.get('种子编号', row.get('Package', '')))).strip()
+            if seed_id == 'nan': seed_id = ""
             
             date_val = row.get('种植日期', row.get('日期', date.today()))
             if pd.isna(date_val):
@@ -289,11 +296,35 @@ def import_plant_records(user_id, df):
             if loc not in LOCATIONS:
                 loc = '未指定'
 
-            # 导入的数据默认非平板
+            # 智能识别备注中的平板日期
+            remark = str(row.get('备注', row.get('Remark', '')))
+            is_plate = False
+            plate_date = None
+            
+            if '平板' in remark or '萌发' in remark:
+                # 匹配类似 2023.10.01 或 10.01 或 10-01
+                match = re.search(r'(\d{4}[./-]\d{1,2}[./-]\d{1,2})', remark)
+                if match:
+                    date_str = match.group(1).replace('.', '-').replace('/', '-')
+                    try:
+                        plate_date = pd.to_datetime(date_str).date()
+                        is_plate = True
+                    except: pass
+                else:
+                    match = re.search(r'(\d{1,2}[./-]\d{1,2})', remark)
+                    if match:
+                        # 补全当前年份
+                        date_str = f"{date.today().year}-" + match.group(1).replace('.', '-').replace('/', '-')
+                        try:
+                            plate_date = pd.to_datetime(date_str).date()
+                            is_plate = True
+                        except: pass
+
+            # 写入数据库
             cur.execute("""
-                INSERT INTO plant_records (user_id, genotype, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """, (user_id, genotype, planting_date, pot_count, germination_days, loc, False, None))
+                INSERT INTO plant_records (user_id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, (user_id, genotype, seed_id, planting_date, pot_count, germination_days, loc, is_plate, plate_date))
             success_count += 1
         except Exception as e:
             continue
@@ -335,7 +366,6 @@ def main_page():
     menu = st.sidebar.radio("功能导航", ["突变体库", "添加批次", "任务管理", "查看计划", "个人植物一览", "提醒设置"])
 
     if menu == "突变体库":
-        # ... (原有突变体代码不变)
         st.subheader("我的突变体库")
         with st.form("add_mutant"):
             name = st.text_input("突变体名称")
@@ -356,7 +386,6 @@ def main_page():
                 delete_mutant(m[0], st.session_state["user_id"]); st.rerun()
 
     elif menu == "添加批次":
-        # ... (原有批次代码不变)
         st.subheader("添加杂交批次")
         mutants = get_mutants(st.session_state["user_id"])
         if not mutants:
@@ -372,7 +401,6 @@ def main_page():
                 st.success(f"✅ {sel.split(' (')[0]} 需在 {sow} 前播种")
 
     elif menu == "任务管理":
-        # ... (原有任务代码不变)
         st.subheader("任务管理（喷Dex / 浇水 / 除蚜虫 / 拍照）")
         mutants = get_mutants(st.session_state["user_id"])
         mutant_options = {"（不关联突变体）": None}
@@ -409,7 +437,6 @@ def main_page():
                 delete_task(t["id"], st.session_state["user_id"]); st.rerun()
 
     elif menu == "查看计划":
-        # ... (原有查看计划代码不变)
         st.subheader("全部计划")
         plans = get_all_plans(st.session_state["user_id"])
         if not plans:
@@ -430,13 +457,14 @@ def main_page():
         
         with st.expander("📥 从腾讯文档快捷导入 (一键粘贴)"):
             st.write("请复制腾讯文档表格的所有内容（包括表头），直接粘贴到下方框中。")
+            st.write("👉 **智能识别**：系统会自动读取“From package”或“种子编号”；如果“备注”里写了包含日期的“平板萌发”，会自动转化为平板生长模式。")
             pasted_data = st.text_area("在此按 Ctrl+V 粘贴表格内容：", height=150)
             if st.button("导入数据"):
                 if pasted_data.strip():
                     try:
                         df_import = pd.read_csv(io.StringIO(pasted_data), sep='\t')
                         count = import_plant_records(st.session_state["user_id"], df_import)
-                        st.success(f"成功导入 {count} 条记录！（默认按土培播种计算）")
+                        st.success(f"成功导入 {count} 条记录！")
                         st.rerun()
                     except Exception as e:
                         st.error(f"导入失败，请检查数据格式。错误信息：{e}")
@@ -447,15 +475,15 @@ def main_page():
         with col_a:
             with st.form("add_plant_record_form"):
                 st.markdown("**手动添加植物记录**")
-                g_type = st.text_input("基因型 (如 Col-0)")
+                g_type = st.text_input("基因型 (如 Col-0, mut-1)")
+                s_id = st.text_input("种子编号 (From package, 可选)")
                 
-                # 是否平板萌发
                 is_plate = st.checkbox("是否为平板萌发后移苗？")
                 
                 if is_plate:
                     plate_date = st.date_input("平板萌发日期")
                     p_date = st.date_input("移苗至土里日期")
-                    p_germ = 2 # 占位，数据库要求非空
+                    p_germ = 2 # 占位
                 else:
                     plate_date = None
                     p_date = st.date_input("直接播种日期")
@@ -466,7 +494,7 @@ def main_page():
                 
                 if st.form_submit_button("添加记录"):
                     if g_type:
-                        add_plant_record(st.session_state["user_id"], g_type, p_date, p_count, p_germ, p_loc, is_plate, plate_date)
+                        add_plant_record(st.session_state["user_id"], g_type, s_id, p_date, p_count, p_germ, p_loc, is_plate, plate_date)
                         st.success("已添加")
                         st.rerun()
         
@@ -474,7 +502,6 @@ def main_page():
             st.markdown("**统一修改某基因型的萌发天数 (仅针对土培)**")
             existing_records = get_plant_records(st.session_state["user_id"])
             if existing_records:
-                # 过滤出非平板的记录
                 soil_records = [r for r in existing_records if not r["is_plate_grown"]]
                 if soil_records:
                     unique_genotypes = list(set([r["genotype"] for r in soil_records]))
@@ -514,19 +541,14 @@ def main_page():
                 is_plate = r["is_plate_grown"]
                 plate_date = r["plate_germination_date"]
                 
-                # 逻辑计算
                 if is_plate and plate_date:
-                    # 平板生长天数 = 移苗日期 - 平板萌发日期
                     plate_days = (p_date - plate_date).days
-                    # 土里生长天数 = 今天 - 移苗日期
                     soil_days = (today - p_date).days
                     if soil_days < 0: soil_days = 0
-                    
                     grow_days_str = f"{plate_days} + {soil_days}"
-                    germ_display = "-" # 平板萌发不需要填土培天数
+                    germ_display = "-"
                     plate_date_str = plate_date.isoformat()
                 else:
-                    # 土培生长天数 = 今天 - (播种日期 + 萌发天数)
                     soil_days = (today - (p_date + timedelta(days=r["germination_days"]))).days
                     if soil_days < 0:
                         grow_days_str = "未萌发"
@@ -538,6 +560,7 @@ def main_page():
                 display_data.append({
                     "ID": r["id"],
                     "基因型": genotype,
+                    "种子编号": r["seed_id"] or "-",
                     "平板萌发日期": plate_date_str,
                     "播种/移苗日期": p_date.isoformat(),
                     "盆数": r["pot_count"],
@@ -565,7 +588,6 @@ def main_page():
     # =========================================================
 
     else:
-        # ... (提醒设置代码不变)
         st.subheader("提醒设置")
         email, raw_val = get_user_info(st.session_state["user_id"])
         if raw_val >= 10:
@@ -590,7 +612,7 @@ def main_page():
             st.success("已更新提醒设置")
 
 if __name__ == "__main__":
-    init_db() # 自动建表/更新表
+    init_db()
     if "user_id" not in st.session_state:
         login_page()
     else:
