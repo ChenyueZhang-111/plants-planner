@@ -1,10 +1,12 @@
 import streamlit as st
 import hashlib
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import pandas as pd
+import io
+import random
 
 # 从云端 secrets 读取数据库连接
 DB_URL = st.secrets["DATABASE_URL"]
@@ -20,8 +22,34 @@ COLOR_MAP = {
     "其他": "#e0e0e0",
 }
 
+# 莫兰迪色系（用于区分不同基因型）
+MORANDI_COLORS = [
+    "#E0E5E9", "#D2D8D8", "#B5C4C8", "#D8CFC4", "#E5DFDA",
+    "#D2C9C4", "#C4C9C8", "#D8C9CC", "#E5D5C4", "#C8D2C4"
+]
+LOCATIONS = ["228生长架", "230生长架", "230气候箱", "组培间", "温室"]
+
 def get_conn():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
+
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
+    # 建个人植物一览表 (如果不存在)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS plant_records (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER REFERENCES users(id),
+            genotype TEXT NOT NULL,
+            planting_date DATE NOT NULL,
+            pot_count INTEGER NOT NULL,
+            germination_days INTEGER NOT NULL DEFAULT 2,
+            location TEXT NOT NULL DEFAULT '未指定',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.commit()
+    conn.close()
 
 def hash_password(password, salt=None):
     if salt is None:
@@ -103,7 +131,7 @@ def add_batch(user_id, mutant_id, target_date):
         conn.close()
         return False
     days = row["weeks_to_flower"]
-    sowing = target_date - timedelta(days=days) 
+    sowing = target_date - timedelta(days=days)
     cur.execute("INSERT INTO batches (user_id, mutant_id, target_flower_date, sowing_date) VALUES (%s, %s, %s, %s)",
                 (user_id, mutant_id, target_date.isoformat(), sowing.isoformat()))
     conn.commit()
@@ -197,6 +225,81 @@ def get_all_plans(user_id):
     plans.sort(key=lambda x: x["_sort"])
     return plans
 
+# ---------- 个人植物一览 CRUD ----------
+def get_plant_records(user_id):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, genotype, planting_date, pot_count, germination_days, location
+        FROM plant_records WHERE user_id = %s ORDER BY planting_date DESC
+    """, (user_id,))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def add_plant_record(user_id, genotype, planting_date, pot_count, germination_days, location):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO plant_records (user_id, genotype, planting_date, pot_count, germination_days, location)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (user_id, genotype, planting_date, pot_count, germination_days, location))
+    conn.commit()
+    conn.close()
+
+def delete_plant_record(record_id, user_id):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM plant_records WHERE id = %s AND user_id = %s", (record_id, user_id))
+    conn.commit()
+    conn.close()
+
+def import_plant_records(user_id, df):
+    conn = get_conn()
+    cur = conn.cursor()
+    success_count = 0
+    for _, row in df.iterrows():
+        try:
+            # 尽量兼容中文列名
+            genotype = str(row.get('基因型', row.get('Genotype', '未知'))).strip()
+            if not genotype or genotype == 'nan': continue
+            
+            # 日期处理
+            date_val = row.get('种植日期', row.get('日期', date.today()))
+            if pd.isna(date_val):
+                planting_date = date.today()
+            else:
+                # 尝试解析字符串日期
+                try:
+                    planting_date = pd.to_datetime(date_val).date()
+                except:
+                    planting_date = date.today()
+            
+            # 盆数处理
+            pot_val = row.get('盆数', row.get('数量', 1))
+            pot_count = int(pot_val) if not pd.isna(pot_val) else 1
+            
+            # 萌发天数默认 2
+            germ_val = row.get('萌发天数', 2)
+            germination_days = int(germ_val) if not pd.isna(germ_val) else 2
+            
+            # 位置
+            loc = str(row.get('位置', row.get('种植位置', '未指定'))).strip()
+            if loc not in LOCATIONS:
+                loc = '未指定'
+                
+            cur.execute("""
+                INSERT INTO plant_records (user_id, genotype, planting_date, pot_count, germination_days, location)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (user_id, genotype, planting_date, pot_count, germination_days, loc))
+            success_count += 1
+        except Exception as e:
+            continue
+    conn.commit()
+    conn.close()
+    return success_count
+
+# ---------- 页面 ----------
 def login_page():
     st.title("🌱 植物播种计划器")
     choice = st.radio("选择操作", ["登录", "注册"], horizontal=True)
@@ -227,7 +330,7 @@ def login_page():
 
 def main_page():
     st.title(f"🌿 欢迎，{st.session_state['username']}")
-    menu = st.sidebar.radio("功能导航", ["突变体库", "添加批次", "任务管理", "查看计划", "提醒设置"])
+    menu = st.sidebar.radio("功能导航", ["突变体库", "添加批次", "任务管理", "查看计划", "个人植物一览", "提醒设置"])
 
     if menu == "突变体库":
         st.subheader("我的突变体库")
@@ -315,11 +418,131 @@ def main_page():
         csv = df.to_csv(index=False).encode("utf-8-sig")
         st.download_button("导出CSV", csv, "plan.csv", "text/csv")
 
+    # ================= 新增模块：个人植物一览 =================
+    elif menu == "个人植物一览":
+        st.subheader("🌱 个人植物一览")
+        
+        # --- 导入区域 ---
+        with st.expander("📥 从腾讯文档快捷导入 (一键粘贴)"):
+            st.write("请复制腾讯文档表格的所有内容（包括表头），直接粘贴到下方框中。")
+            st.write("👉 **注意**：系统会自动识别表头。即使包含“土壤”等不需要的列也没关系。")
+            pasted_data = st.text_area("在此按 Ctrl+V 粘贴表格内容：", height=150)
+            
+            if st.button("导入数据"):
+                if pasted_data.strip():
+                    try:
+                        # 假设复制出来是制表符分隔的文本
+                        df_import = pd.read_csv(io.StringIO(pasted_data), sep='\t')
+                        count = import_plant_records(st.session_state["user_id"], df_import)
+                        st.success(f"成功导入 {count} 条植物记录！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"导入失败，请检查数据格式。错误信息：{e}")
+                else:
+                    st.warning("请先粘贴表格内容。")
+
+        st.divider()
+
+        # --- 手动添加与统一修改萌发天数区域 ---
+        col_a, col_b = st.columns(2)
+        with col_a:
+            with st.form("add_plant_record_form"):
+                st.markdown("**手动添加植物记录**")
+                g_type = st.text_input("基因型 (如 Col-0, mut-1)")
+                p_date = st.date_input("种植日期")
+                p_count = st.number_input("盆数", 1, 200, 1)
+                p_germ = st.number_input("萌发天数 (默认2天)", 0, 30, 2)
+                p_loc = st.selectbox("种植位置", LOCATIONS)
+                
+                if st.form_submit_button("添加记录"):
+                    if g_type:
+                        add_plant_record(st.session_state["user_id"], g_type, p_date, p_count, p_germ, p_loc)
+                        st.success("已添加")
+                        st.rerun()
+        
+        with col_b:
+            st.markdown("**统一修改某基因型的萌发天数**")
+            st.info("如果你的某批植物萌发时间不是 2 天，可以在这里一键统一修改。")
+            existing_records = get_plant_records(st.session_state["user_id"])
+            if existing_records:
+                unique_genotypes = list(set([r["genotype"] for r in existing_records]))
+                target_g = st.selectbox("选择基因型", unique_genotypes)
+                new_germ = st.number_input("修改为 (天)", 0, 30, 2, key="bulk_germ")
+                if st.button("统一应用此天数"):
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    cur.execute("UPDATE plant_records SET germination_days = %s WHERE user_id = %s AND genotype = %s",
+                                (new_germ, st.session_state["user_id"], target_g))
+                    conn.commit()
+                    conn.close()
+                    st.success("修改成功！")
+                    st.rerun()
+
+        st.divider()
+
+        # --- 表格展示区域 ---
+        records = get_plant_records(st.session_state["user_id"])
+        if not records:
+            st.info("暂无植物记录，请使用上方功能添加或导入。")
+        else:
+            # 处理成 DataFrame
+            display_data = []
+            today = date.today()
+            
+            # 使用字典记录每个基因型对应的莫兰迪颜色
+            genotype_colors = {}
+            color_idx = 0
+            
+            for r in records:
+                genotype = r["genotype"]
+                if genotype not in genotype_colors:
+                    genotype_colors[genotype] = MORANDI_COLORS[color_idx % len(MORANDI_COLORS)]
+                    color_idx += 1
+                    
+                planting_date = r["planting_date"]
+                germ_days = r["germination_days"]
+                
+                # 计算萌发至今：当前日期 - (种植日期 + 萌发天数)
+                days_since_germ = (today - (planting_date + timedelta(days=germ_days))).days
+                if days_since_germ < 0:
+                    days_since_germ = "未萌发"
+                
+                display_data.append({
+                    "ID": r["id"],
+                    "基因型": genotype,
+                    "种植日期": planting_date.isoformat(),
+                    "盆数": r["pot_count"],
+                    "萌发天数": germ_days,
+                    "萌发至今(天)": days_since_germ,
+                    "种植位置": r["location"]
+                })
+            
+            df_view = pd.DataFrame(display_data)
+            
+            # 定义染色函数
+            def color_genotype(val):
+                if val in genotype_colors:
+                    return f"background-color: {genotype_colors[val]}"
+                return ""
+            
+            # 注意：pandas 2.0+ 推荐用 map 而不是 applymap
+            styled_df = df_view.style.map(color_genotype, subset=["基因型"])
+            
+            # 隐藏 ID 列展示
+            st.dataframe(styled_df, use_container_width=True, hide_index=True)
+            
+            # --- 删除区域 ---
+            with st.expander("🗑️ 删除植物记录"):
+                del_id = st.selectbox("选择要删除的记录 ID", df_view["ID"].tolist())
+                if st.button("确认删除"):
+                    delete_plant_record(del_id, st.session_state["user_id"])
+                    st.rerun()
+
+    # =========================================================
+
     else:
         st.subheader("提醒设置")
         email, raw_val = get_user_info(st.session_state["user_id"])
-        
-        # 解析此前保存的设置
         if raw_val >= 10:
             default_advance = raw_val - 10
             default_on_day = True
@@ -328,7 +551,6 @@ def main_page():
             default_on_day = False
             
         new_email = st.text_input("接收提醒的邮箱", value=email)
-        
         col1, col2 = st.columns([1, 1])
         with col1:
             new_advance = st.number_input("提前几天提醒（0 表示不提前）", 0, 14, value=default_advance)
@@ -336,15 +558,14 @@ def main_page():
             new_on_day = st.checkbox("是否在当天也提醒", value=default_on_day)
             
         if st.button("保存设置"):
-            # 如果勾选当天，就把天数加 10 存进去作为标记
             saved_val = new_advance
             if new_on_day:
                 saved_val = new_advance + 10
-                
             update_user_info(st.session_state["user_id"], new_email, saved_val)
             st.success("已更新提醒设置")
 
 if __name__ == "__main__":
+    init_db() # 自动建表
     if "user_id" not in st.session_state:
         login_page()
     else:
