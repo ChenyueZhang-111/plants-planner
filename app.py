@@ -27,7 +27,7 @@ MORANDI_COLORS = [
     "#E0E5E9", "#D2D8D8", "#B5C4C8", "#D8CFC4", "#E5DFDA",
     "#D2C9C4", "#C4C9C8", "#D8C9CC", "#E5D5C4", "#C8D2C4"
 ]
-LOCATIONS = ["228生长架", "230生长架", "230气候箱", "组培间", "未指定"]
+LOCATIONS = ["228生长架", "230生长架", "230气候箱", "组培间", "温室"]
 
 def get_conn():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
@@ -35,7 +35,6 @@ def get_conn():
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
-    # 建个人植物一览表
     cur.execute("""
         CREATE TABLE IF NOT EXISTS plant_records (
             id SERIAL PRIMARY KEY,
@@ -51,7 +50,6 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
-    # 兼容旧表，自动增加新列
     try:
         cur.execute("ALTER TABLE plant_records ADD COLUMN is_plate_grown BOOLEAN DEFAULT FALSE;")
         cur.execute("ALTER TABLE plant_records ADD COLUMN plate_germination_date DATE;")
@@ -236,6 +234,25 @@ def get_all_plans(user_id):
     return plans
 
 # ---------- 个人植物一览 CRUD ----------
+def auto_clean_old_records(user_id):
+    """自动删除萌发超过90天的植物记录"""
+    conn = get_conn()
+    cur = conn.cursor()
+    # 删除平板萌发超过90天的
+    cur.execute("""
+        DELETE FROM plant_records 
+        WHERE user_id = %s AND is_plate_grown = TRUE 
+        AND plate_germination_date + interval '90 days' < CURRENT_DATE
+    """, (user_id,))
+    # 删除土培萌发超过90天的
+    cur.execute("""
+        DELETE FROM plant_records 
+        WHERE user_id = %s AND is_plate_grown = FALSE 
+        AND planting_date + (germination_days || ' days')::interval + interval '90 days' < CURRENT_DATE
+    """, (user_id,))
+    conn.commit()
+    conn.close()
+
 def get_plant_records(user_id):
     conn = get_conn()
     cur = conn.cursor()
@@ -257,10 +274,13 @@ def add_plant_record(user_id, genotype, seed_id, planting_date, pot_count, germi
     conn.commit()
     conn.close()
 
-def delete_plant_record(record_id, user_id):
+def delete_plant_records(record_ids, user_id):
+    """批量删除"""
+    if not record_ids:
+        return
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("DELETE FROM plant_records WHERE id = %s AND user_id = %s", (record_id, user_id))
+    cur.execute("DELETE FROM plant_records WHERE id = ANY(%s) AND user_id = %s", (record_ids, user_id))
     conn.commit()
     conn.close()
 
@@ -273,7 +293,6 @@ def import_plant_records(user_id, df):
             genotype = str(row.get('基因型', row.get('Genotype', '未知'))).strip()
             if not genotype or genotype == 'nan': continue
             
-            # 获取种子编号
             seed_id = str(row.get('From package', row.get('种子编号', row.get('Package', '')))).strip()
             if seed_id == 'nan': seed_id = ""
             
@@ -296,13 +315,11 @@ def import_plant_records(user_id, df):
             if loc not in LOCATIONS:
                 loc = '未指定'
 
-            # 智能识别备注中的平板日期
             remark = str(row.get('备注', row.get('Remark', '')))
             is_plate = False
             plate_date = None
             
             if '平板' in remark or '萌发' in remark:
-                # 匹配类似 2023.10.01 或 10.01 或 10-01
                 match = re.search(r'(\d{4}[./-]\d{1,2}[./-]\d{1,2})', remark)
                 if match:
                     date_str = match.group(1).replace('.', '-').replace('/', '-')
@@ -313,14 +330,12 @@ def import_plant_records(user_id, df):
                 else:
                     match = re.search(r'(\d{1,2}[./-]\d{1,2})', remark)
                     if match:
-                        # 补全当前年份
                         date_str = f"{date.today().year}-" + match.group(1).replace('.', '-').replace('/', '-')
                         try:
                             plate_date = pd.to_datetime(date_str).date()
                             is_plate = True
                         except: pass
 
-            # 写入数据库
             cur.execute("""
                 INSERT INTO plant_records (user_id, genotype, seed_id, planting_date, pot_count, germination_days, location, is_plate_grown, plate_germination_date)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -422,9 +437,10 @@ def main_page():
                 st.success("已添加任务"); st.rerun()
 
         st.divider()
+        st.markdown("### 日常任务列表")
         tasks = get_tasks(st.session_state["user_id"])
         if not tasks:
-            st.info("暂无任务")
+            st.info("暂无日常任务")
         for t in tasks:
             c1, c2, c3 = st.columns([3, 3, 1])
             c1.write(f"**{t['task_type']}** {t['title'] or ''} {t['name'] or ''}")
@@ -435,6 +451,20 @@ def main_page():
                 c2.write(f"{t['start_date']}")
             if c3.button("删除", key=f"delt_{t['id']}"):
                 delete_task(t["id"], st.session_state["user_id"]); st.rerun()
+
+        # 【新增】杂交播种计划列表及删除
+        st.divider()
+        st.markdown("### 杂交播种计划列表")
+        st.caption("这里展示通过“添加批次”生成的播种与开花计划，可在此删除。")
+        batches = get_batches(st.session_state["user_id"])
+        if not batches:
+            st.info("暂无杂交播种计划")
+        for b in batches:
+            c1, c2, c3 = st.columns([3, 3, 1])
+            c1.write(f"**{b[1]}** (周期 {b[2]} 天)")
+            c2.write(f"目标开花: {b[3]} | 最晚播种: {b[4]}")
+            if c3.button("删除", key=f"del_batch_{b[0]}"):
+                delete_batch(b[0], st.session_state["user_id"]); st.rerun()
 
     elif menu == "查看计划":
         st.subheader("全部计划")
@@ -455,6 +485,10 @@ def main_page():
     elif menu == "个人植物一览":
         st.subheader("🌱 个人植物一览")
         
+        # 【新增】自动清理机制与提示
+        auto_clean_old_records(st.session_state["user_id"])
+        st.info("💡 **温馨提示**：植物萌发满 **90 天** 后，系统会自动清理这些记录。你也可以随时在表格下方勾选进行批量删除。")
+
         with st.expander("📥 从腾讯文档快捷导入 (一键粘贴)"):
             st.write("请复制腾讯文档表格的所有内容（包括表头），直接粘贴到下方框中。")
             st.write("👉 **智能识别**：系统会自动读取“From package”或“种子编号”；如果“备注”里写了包含日期的“平板萌发”，会自动转化为平板生长模式。")
@@ -521,7 +555,7 @@ def main_page():
 
         st.divider()
 
-        # --- 表格展示区域 ---
+        # --- 表格展示与批量删除区域 ---
         records = get_plant_records(st.session_state["user_id"])
         if not records:
             st.info("暂无植物记录，请使用上方功能添加或导入。")
@@ -579,11 +613,17 @@ def main_page():
             styled_df = df_view.style.map(color_genotype, subset=["基因型"])
             st.dataframe(styled_df, use_container_width=True, hide_index=True)
             
-            with st.expander("🗑️ 删除植物记录"):
-                del_id = st.selectbox("选择要删除的记录 ID", df_view["ID"].tolist())
-                if st.button("确认删除"):
-                    delete_plant_record(del_id, st.session_state["user_id"])
-                    st.rerun()
+            # 【新增】批量删除区域
+            with st.expander("🗑️ 删除植物记录 (批量或单个)"):
+                all_ids = df_view["ID"].tolist()
+                selected_ids = st.multiselect("勾选要删除的记录 ID", all_ids)
+                if st.button("确认批量删除选中记录"):
+                    if selected_ids:
+                        delete_plant_records(selected_ids, st.session_state["user_id"])
+                        st.success(f"已成功删除 {len(selected_ids)} 条记录！")
+                        st.rerun()
+                    else:
+                        st.warning("请先至少勾选一个记录。")
 
     # =========================================================
 
