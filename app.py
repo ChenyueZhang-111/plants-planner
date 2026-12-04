@@ -489,18 +489,19 @@ def main_page():
         auto_clean_old_records(st.session_state["user_id"])
         st.info("💡 **温馨提示**：植物萌发满 **90 天** 后，系统会自动清理这些记录。你也可以随时在表格下方勾选进行批量删除。")
 
-         with st.expander("📥 上传 Excel 导入"):
-            st.write("上传 .xlsx / .xls 表格文件。")
+        with st.expander("📥 从腾讯文档快捷导入 (一键粘贴)"):
+            st.write("请复制腾讯文档表格的所有内容（包括表头），直接粘贴到下方框中。")
             st.write("👉 **智能识别**：系统会自动读取“From package”或“种子编号”；如果“备注”里写了包含日期的“平板萌发”，会自动转化为平板生长模式。")
-            uploaded_file = st.file_uploader("选择 Excel 文件", type=["xlsx", "xls"])
-            if uploaded_file is not None:
-                try:
-                    df_import = pd.read_excel(uploaded_file)
-                    count = import_plant_records(st.session_state["user_id"], df_import)
-                    st.success(f"成功导入 {count} 条记录！")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"导入失败，请检查数据格式。错误信息：{e}")
+            pasted_data = st.text_area("在此按 Ctrl+V 粘贴表格内容：", height=150)
+            if st.button("导入数据"):
+                if pasted_data.strip():
+                    try:
+                        df_import = pd.read_csv(io.StringIO(pasted_data), sep='\t')
+                        count = import_plant_records(st.session_state["user_id"], df_import)
+                        st.success(f"成功导入 {count} 条记录！")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"导入失败，请检查数据格式。错误信息：{e}")
 
 
         st.divider()
